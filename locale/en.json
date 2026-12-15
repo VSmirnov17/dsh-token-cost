@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Token cost",
-    "description": "Shows an estimate of money spent on tokens as an icon and amount below the composer, right of the context meter, with the total DeepSeek account balance (topped-up plus granted) in parentheses. Click it for the current task, session, and balance breakdowns; prices are configurable per model and default to official DeepSeek rates."
+    "description": "Shows an estimate of money spent on tokens as an icon and amount below the composer, right of the context meter. For DeepSeek account routes the total account balance follows in parentheses; for OpenCode Go routes the remaining subscription limits are shown instead; other providers show the dollar cost alone. Click it for the current task and session breakdowns plus the active balance or subscription details; prices are configurable per model and default to official DeepSeek rates."
   }
 }

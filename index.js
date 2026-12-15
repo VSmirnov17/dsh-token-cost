@@ -16,6 +16,14 @@ const BUCKET_KEYS = ['uncachedInputTokens', 'outputTokens', 'cacheReadTokens', '
 const RATE_KEYS = ['input', 'output', 'cacheRead', 'cacheWrite']
 const TARIFFS = ['peak', 'offPeak']
 
+/** Exact Fetch route on the authenticated harness connection that proxies the usage read. */
+const OPENCODE_GO_USAGE_ROUTE = '/api/token-cost/opencode-go-usage'
+const OPENCODE_GO_DEFAULT_BASE_URL = 'https://opencode.ai/inference/go'
+const OPENCODE_GO_DEFAULT_API_KEY_ENV = 'OPENCODE_GO_API_KEY'
+const OPENCODE_GO_METERS = ['rolling', 'weekly', 'monthly']
+const OPENCODE_GO_CACHE_MS = 10_000
+const CREDENTIAL_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
+
 /**
  * Official DeepSeek API prices, in USD per 1M tokens, as published on
  * https://api-docs.deepseek.com/quick_start/pricing on 2026-12-14.
@@ -98,6 +106,33 @@ function normalizePrice(value, where, base = {}) {
   return rates
 }
 
+/** Validate the OpenCode Go subscription read settings. @param {unknown} value */
+function normalizeOpencodeGo(value) {
+  const raw = value === undefined || value === null ? {} : value
+  if (!isRecord(raw)) throw new Error('config.opencodeGo must be an object')
+
+  const apiKeyEnv = raw.apiKeyEnv === undefined ? OPENCODE_GO_DEFAULT_API_KEY_ENV : raw.apiKeyEnv
+  if (typeof apiKeyEnv !== 'string' || !CREDENTIAL_REF_PATTERN.test(apiKeyEnv)) {
+    throw new Error('config.opencodeGo.apiKeyEnv must be a credential reference name')
+  }
+
+  const baseURL = raw.baseURL === undefined ? OPENCODE_GO_DEFAULT_BASE_URL : raw.baseURL
+  if (typeof baseURL !== 'string' || baseURL.length === 0) {
+    throw new Error('config.opencodeGo.baseURL must be a non-empty string')
+  }
+  let parsed
+  try {
+    parsed = new URL(baseURL)
+  } catch {
+    throw new Error('config.opencodeGo.baseURL must be an absolute URL')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('config.opencodeGo.baseURL must be an http(s) URL')
+  }
+
+  return { apiKeyEnv, baseURL: baseURL.replace(/\/+$/, '') }
+}
+
 /**
  * Resolve the plugin Config: defaults for the shipped DeepSeek models, user
  * overrides layered over matching default entries, and optional provider/model
@@ -137,7 +172,9 @@ export function normalizeConfig(input) {
     fallback = normalizePrice(raw.fallback, 'fallback')
   }
 
-  return { currency, offPeakPricing, models, fallback }
+  const opencodeGo = normalizeOpencodeGo(raw.opencodeGo)
+
+  return { currency, offPeakPricing, models, fallback, opencodeGo }
 }
 
 /** A Standard Schema V1 object Cordis uses for both Config validation and `parse`. */
@@ -217,6 +254,12 @@ function validateView(value) {
   if (!isRecord(value)) throw new Error('tokenCost view must be an object')
   if (typeof value.currency !== 'string') throw new Error('tokenCost view.currency must be a string')
   if (value.turn !== null && !isCount(value.turn)) throw new Error('tokenCost view.turn must be null or a number')
+  if (value.provider !== null && typeof value.provider !== 'string') {
+    throw new Error('tokenCost view.provider must be null or a string')
+  }
+  if (value.model !== null && typeof value.model !== 'string') {
+    throw new Error('tokenCost view.model must be null or a string')
+  }
   for (const side of ['task', 'session']) {
     const part = value[side]
     if (!isRecord(part)) throw new Error(`tokenCost view.${side} must be an object`)
@@ -536,9 +579,12 @@ function computeSide(record, config, index) {
 function computeView(state, config, index) {
   const task = computeSide(state.task, config, index)
   const session = computeSide(state.session, config, index)
+  const route = state.route
   return {
     currency: config.currency,
     turn: state.currentTurn,
+    provider: route === null ? null : route.provider,
+    model: route === null ? null : route.model,
     task: {
       cost: task.cost,
       tokens: task.tokens,
@@ -552,6 +598,31 @@ function computeView(state, config, index) {
       unpricedTokens: session.unpricedTokens,
     },
   }
+}
+
+/**
+ * Parse the OpenCode Go usage response into whole-number percentages. The
+ * endpoint reports how much of each limit is used; remaining amounts are
+ * derived by the Client. Exported for tests.
+ * @param {unknown} payload
+ */
+export function parseOpencodeGoUsage(payload) {
+  if (!isRecord(payload) || !isRecord(payload.usage)) return null
+  const usage = {}
+  for (const name of OPENCODE_GO_METERS) {
+    const meter = payload.usage[name]
+    if (!isRecord(meter)) continue
+    const percent = meter.percent
+    if (typeof percent !== 'number' || !Number.isFinite(percent)) continue
+    usage[name] = {
+      status: meter.status === 'rate-limited' ? 'rate-limited' : 'ok',
+      percent: Math.min(100, Math.max(0, Math.round(percent))),
+      resetsAt: typeof meter.resetsAt === 'string' && Number.isFinite(Date.parse(meter.resetsAt))
+        ? meter.resetsAt
+        : null,
+    }
+  }
+  return Object.keys(usage).length === 0 ? null : usage
 }
 
 function initialState() {
@@ -601,4 +672,66 @@ export function createTokenCostProjection(config) {
  */
 export async function apply(ctx, config) {
   await ctx.sessionProjections.register(createTokenCostProjection(config))
+
+  // The subscription read is optional: profiles without the connection or
+  // credential store still get the token-cost projections and the dollar pill.
+  const resolved = normalizeConfig(config)
+  ctx.inject(['connection', 'credentials'], (scope) => {
+    const cache = { at: 0, result: null }
+
+    async function readOpencodeGoUsage() {
+      const now = Date.now()
+      if (cache.result !== null && now - cache.at < OPENCODE_GO_CACHE_MS) return cache.result
+      const settings = resolved.opencodeGo
+      let result
+      try {
+        const credential = await scope.credentials.resolve(settings.apiKeyEnv)
+        const token = credential && typeof credential.value === 'string' ? credential.value.trim() : ''
+        if (token === '') {
+          result = { ok: false, reason: 'missing-key' }
+        } else {
+          const response = await fetch(`${settings.baseURL}/v1/usage`, {
+            headers: {
+              authorization: `Bearer ${token}`,
+              accept: 'application/json',
+            },
+            signal: AbortSignal.timeout(10_000),
+          })
+          if (response.status === 401) {
+            result = { ok: false, reason: 'unauthorized' }
+          } else if (response.status === 403) {
+            result = { ok: false, reason: 'not-subscribed' }
+          } else if (!response.ok) {
+            result = { ok: false, reason: 'unavailable', status: response.status }
+          } else {
+            const usage = parseOpencodeGoUsage(await response.json())
+            result = usage === null
+              ? { ok: false, reason: 'malformed' }
+              : { ok: true, usage }
+          }
+        }
+      } catch {
+        result = { ok: false, reason: 'unavailable' }
+      }
+      cache.result = result
+      cache.at = Date.now()
+      return result
+    }
+
+    scope.effect(() => scope.connection.fetch.register({
+      path: OPENCODE_GO_USAGE_ROUTE,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        const result = await readOpencodeGoUsage()
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+          },
+        })
+      },
+    }), `token-cost: GET ${OPENCODE_GO_USAGE_ROUTE}`)
+  })
 }

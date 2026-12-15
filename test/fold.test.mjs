@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createTokenCostProjection, normalizeConfig } from '../index.js'
+import { createTokenCostProjection, normalizeConfig, parseOpencodeGoUsage } from '../index.js'
 
 const PEAK = Date.parse('2026-12-14T02:00:00Z') // Monday, inside DeepSeek peak hours
 const OFF_PEAK = Date.parse('2026-12-14T12:00:00Z') // Monday, outside peak hours
@@ -163,6 +163,53 @@ function apply(definition, state, event) {
   assert.equal(definition.wire.view(s), first)
   const ignored = apply(definition, s, { type: 'some/unrelated-event', time: PEAK, data: {} })
   assert.equal(ignored, s)
+}
+
+// The view reports the active route so the Client can choose the DeepSeek
+// account balance or an external provider's subscription usage.
+{
+  const { definition, state } = fresh()
+  assert.equal(definition.wire.view(state).provider, null)
+  let s = apply(definition, state, { type: 'turn/start', time: PEAK, data: { turn: 1 } })
+  s = apply(definition, s, ROUTE('opencode-go', 'deepseek-v4.1-flash'))
+  s = apply(definition, s, MESSAGE(1, 1, 'opencode-go', 'deepseek-v4.1-flash', { inputTokens: 1_000_000, outputTokens: 0 }))
+  const view = definition.wire.view(s)
+  assert.equal(view.provider, 'opencode-go')
+  assert.equal(view.model, 'deepseek-v4.1-flash')
+  assert.equal(view.session.cost, 0.3)
+}
+
+// OpenCode Go usage responses: percentages are clamped to whole numbers and
+// only recognized meters with a numeric percent are kept.
+{
+  const usage = parseOpencodeGoUsage({
+    usage: {
+      rolling: { status: 'ok', percent: 30, resetsAt: '2026-11-21T15:00:00.000Z' },
+      weekly: { status: 'rate-limited', percent: 100.4, resetsAt: '2026-11-23T00:00:00.000Z' },
+      monthly: { status: 'ok', percent: -5 },
+      unknown: { status: 'ok', percent: 1 },
+    },
+  })
+  assert.deepEqual(usage, {
+    rolling: { status: 'ok', percent: 30, resetsAt: '2026-11-21T15:00:00.000Z' },
+    weekly: { status: 'rate-limited', percent: 100, resetsAt: '2026-11-23T00:00:00.000Z' },
+    monthly: { status: 'ok', percent: 0, resetsAt: null },
+  })
+  assert.equal(parseOpencodeGoUsage({ usage: {} }), null)
+  assert.equal(parseOpencodeGoUsage({}), null)
+}
+
+// OpenCode Go read settings have safe defaults and reject bad credential names.
+{
+  const config = normalizeConfig({})
+  assert.deepEqual(config.opencodeGo, {
+    apiKeyEnv: 'OPENCODE_GO_API_KEY',
+    baseURL: 'https://opencode.ai/inference/go',
+  })
+  const custom = normalizeConfig({ opencodeGo: { apiKeyEnv: 'MY_GO_KEY', baseURL: 'https://example.test/go/' } })
+  assert.deepEqual(custom.opencodeGo, { apiKeyEnv: 'MY_GO_KEY', baseURL: 'https://example.test/go' })
+  assert.throws(() => normalizeConfig({ opencodeGo: { apiKeyEnv: 'not a key' } }))
+  assert.throws(() => normalizeConfig({ opencodeGo: { baseURL: 'ftp://example.test' } }))
 }
 
 console.log('token-cost fold tests passed')

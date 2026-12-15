@@ -6,6 +6,10 @@ window.__ModuleLoader__.load({
     const { useEffect, useId, useRef, useState, useSyncExternalStore } = React
 
     const NS = 'token-cost'
+    const ACCOUNT_PROVIDER = 'deepseek-account'
+    const QUOTA_PROVIDER = 'opencode-go'
+    const QUOTA_ENDPOINT = '/api/token-cost/opencode-go-usage'
+    const QUOTA_METERS = ['rolling', 'weekly', 'monthly']
 
     const EN = {
       title: 'Token cost',
@@ -24,8 +28,21 @@ window.__ModuleLoader__.load({
       balanceUnavailable: 'Unavailable',
       balanceNote: 'Account balance is read from your DeepSeek account and may lag behind the latest charge.',
       balanceFailedNote: 'Could not read the account balance.',
+      quotaTitle: 'OpenCode Go subscription',
+      quotaRolling: '5-hour limit',
+      quotaWeekly: 'Weekly limit',
+      quotaMonthly: 'Monthly limit',
+      quotaLeft: '{percent}% left',
+      quotaLoading: 'Loading',
+      quotaUnavailable: 'Unavailable',
+      quotaNote: 'Subscription usage is read from your OpenCode account and may lag behind the latest request.',
+      quotaFailedNote: 'Could not read the OpenCode Go subscription usage.',
+      quotaMissingKey: 'The OpenCode Go API key is not configured in your DSH credentials.',
+      quotaUnauthorized: 'The OpenCode Go API key was rejected.',
+      quotaNotSubscribed: 'The OpenCode Go subscription is not active for this key.',
       aria: 'Estimated token cost: task {task}, session {session}',
       ariaBalance: 'Estimated token cost: task {task}, session {session}, total account balance: {balance}',
+      ariaQuota: 'Estimated token cost: task {task}, session {session}, OpenCode Go remaining: {quota}',
     }
 
     const RU = {
@@ -45,8 +62,21 @@ window.__ModuleLoader__.load({
       balanceUnavailable: 'Недоступен',
       balanceNote: 'Баланс берётся из аккаунта DeepSeek и может отставать от последнего списания.',
       balanceFailedNote: 'Не удалось прочитать баланс аккаунта.',
+      quotaTitle: 'Подписка OpenCode Go',
+      quotaRolling: 'Лимит на 5 часов',
+      quotaWeekly: 'Недельный лимит',
+      quotaMonthly: 'Месячный лимит',
+      quotaLeft: 'осталось {percent}%',
+      quotaLoading: 'Загружается',
+      quotaUnavailable: 'Недоступно',
+      quotaNote: 'Остаток подписки берётся из аккаунта OpenCode и может отставать от последних запросов.',
+      quotaFailedNote: 'Не удалось прочитать остатки подписки OpenCode Go.',
+      quotaMissingKey: 'Ключ API OpenCode Go не настроен в учётных данных DSH.',
+      quotaUnauthorized: 'Ключ API OpenCode Go отклонён.',
+      quotaNotSubscribed: 'Подписка OpenCode Go не активна для этого ключа.',
       aria: 'Примерная стоимость токенов: задача {task}, за сессию {session}',
       ariaBalance: 'Примерная стоимость токенов: задача {task}, за сессию {session}, общий баланс аккаунта: {balance}',
+      ariaQuota: 'Примерная стоимость токенов: задача {task}, за сессию {session}, осталось по подписке OpenCode Go: {quota}',
     }
 
     const CSS = `
@@ -337,6 +367,69 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    function quotaMeterLabel(name, t) {
+      if (name === 'rolling') return t('quotaRolling')
+      if (name === 'weekly') return t('quotaWeekly')
+      return t('quotaMonthly')
+    }
+
+    function remainingPercent(usage, name) {
+      const meter = usage && typeof usage === 'object' ? usage[name] : null
+      if (!meter || typeof meter !== 'object') return null
+      const used = typeof meter.percent === 'number' && Number.isFinite(meter.percent)
+        ? Math.min(100, Math.max(0, meter.percent))
+        : 0
+      return Math.max(0, 100 - used)
+    }
+
+    // The tightest remaining limit is the headroom left before any limit blocks
+    // the subscription; the panel lists all three meters separately.
+    function quotaDisplay(state, t) {
+      if (state.status === 'idle' || state.status === 'loading') return '…'
+      if (state.status !== 'ready' || !state.usage) return '—'
+      const values = QUOTA_METERS.map((name) => remainingPercent(state.usage, name))
+        .filter((value) => value !== null)
+      if (values.length === 0) return '—'
+      const percent = Math.round(Math.min(...values))
+      return t('quotaLeft', { percent: String(percent) })
+    }
+
+    function quotaAria(state, t) {
+      if (state.status === 'idle' || state.status === 'loading') return t('quotaLoading')
+      if (state.status !== 'ready' || !state.usage) return t('quotaUnavailable')
+      const parts = []
+      for (const name of QUOTA_METERS) {
+        const remaining = remainingPercent(state.usage, name)
+        if (remaining === null) continue
+        parts.push(`${quotaMeterLabel(name, t)}: ${Math.round(remaining)}%`)
+      }
+      return parts.length === 0 ? t('quotaUnavailable') : parts.join(', ')
+    }
+
+    function quotaFailureText(reason, t) {
+      if (reason === 'missing-key') return t('quotaMissingKey')
+      if (reason === 'unauthorized') return t('quotaUnauthorized')
+      if (reason === 'not-subscribed') return t('quotaNotSubscribed')
+      return t('quotaFailedNote')
+    }
+
+    function formatResetTime(iso) {
+      if (typeof iso !== 'string') return null
+      const date = new Date(iso)
+      if (Number.isNaN(date.getTime())) return null
+      const now = new Date()
+      const sameDay = date.getFullYear() === now.getFullYear()
+        && date.getMonth() === now.getMonth()
+        && date.getDate() === now.getDate()
+      try {
+        return sameDay
+          ? date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          : date.toLocaleDateString([], { month: 'short', day: 'numeric' })
+      } catch (_error) {
+        return date.toISOString().slice(0, 10)
+      }
+    }
+
     function createBalanceStore() {
       let snapshot = { status: 'idle', normal: [], bonus: [], updatedAt: 0 }
       const listeners = new Set()
@@ -502,7 +595,99 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function createQuotaStore() {
+      let snapshot = { status: 'idle', usage: null, reason: null, updatedAt: 0 }
+      const listeners = new Set()
+      let timer = null
+      let inFlight = false
+      let queued = false
+      let queuedForce = false
+      let generation = 0
+      let lastAttemptAt = 0
+
+      function publish(next) {
+        snapshot = next
+        for (const listener of [...listeners]) listener()
+      }
+
+      async function refresh() {
+        if (inFlight) return
+        const run = ++generation
+        inFlight = true
+        lastAttemptAt = Date.now()
+        if (snapshot.status !== 'ready') publish({ ...snapshot, status: 'loading', reason: null })
+        try {
+          const response = await fetch(QUOTA_ENDPOINT, {
+            credentials: 'same-origin',
+            headers: { accept: 'application/json' },
+          })
+          if (run !== generation) return
+          if (!response.ok) {
+            publish({ status: 'unavailable', usage: null, reason: 'unavailable', updatedAt: Date.now() })
+            return
+          }
+          const body = await response.json().catch(() => null)
+          if (run !== generation) return
+          if (body && body.ok === true && body.usage && typeof body.usage === 'object') {
+            publish({ status: 'ready', usage: body.usage, reason: null, updatedAt: Date.now() })
+            return
+          }
+          const reason = body && typeof body.reason === 'string' ? body.reason : 'unavailable'
+          publish({ status: 'unavailable', usage: null, reason, updatedAt: Date.now() })
+        } catch (_error) {
+          if (run === generation) {
+            publish({ status: 'unavailable', usage: null, reason: 'unavailable', updatedAt: Date.now() })
+          }
+        } finally {
+          if (run === generation) {
+            inFlight = false
+            if (queued) {
+              const forceNext = queuedForce
+              queued = false
+              queuedForce = false
+              requestRefresh(forceNext)
+            }
+          }
+        }
+      }
+
+      function requestRefresh(force) {
+        if (inFlight) {
+          queued = true
+          if (force) queuedForce = true
+          return
+        }
+        const wait = BALANCE_REFRESH_MS - (Date.now() - lastAttemptAt)
+        if (!force && wait > 0) {
+          if (timer === null) {
+            timer = setTimeout(() => {
+              timer = null
+              requestRefresh(false)
+            }, wait)
+          }
+          return
+        }
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        void refresh()
+      }
+
+      return {
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+        getSnapshot() {
+          return snapshot
+        },
+        requestRefresh,
+      }
+    }
+
     const balanceStore = createBalanceStore()
+    const quotaStore = createQuotaStore()
 
     function CostRow({ label, value }) {
       return h(React.Fragment, null,
@@ -553,10 +738,41 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    function QuotaSection({ state, t }) {
+      if (state.status === 'idle') return null
+      const ready = state.status === 'ready' && state.usage
+      const totalText = ready
+        ? quotaDisplay(state, t)
+        : state.status === 'loading'
+          ? t('quotaLoading')
+          : t('quotaUnavailable')
+      const rows = []
+      if (ready) {
+        for (const name of QUOTA_METERS) {
+          const remaining = remainingPercent(state.usage, name)
+          if (remaining === null) continue
+          const meter = state.usage[name]
+          const reset = formatResetTime(meter && meter.resetsAt)
+          const left = t('quotaLeft', { percent: String(Math.round(remaining)) })
+          rows.push(h(CostRow, {
+            key: name,
+            label: quotaMeterLabel(name, t),
+            value: reset === null ? left : `${left} · ${reset}`,
+          }))
+        }
+      }
+      return h('section', { className: 'dshtc-section' },
+        h('div', { className: 'dshtc-total' },
+          h('span', null, t('quotaTitle')),
+          h('strong', null, totalText)),
+        rows.length > 0 ? h('dl', { className: 'dshtc-dl' }, rows) : null)
+    }
+
     function TokenCostPill({ useProjection, useDocumentPortal, t, sessionId }) {
       const view = useProjection('tokenCost')
       const Portal = useDocumentPortal()
       const balanceState = useSyncExternalStore(balanceStore.subscribe, balanceStore.getSnapshot)
+      const quotaState = useSyncExternalStore(quotaStore.subscribe, quotaStore.getSnapshot)
       const panelId = useId()
       const [open, setOpen] = useState(false)
       const [position, setPosition] = useState(null)
@@ -567,6 +783,8 @@ window.__ModuleLoader__.load({
       const costSignature = hasTokens && view && view.session
         ? `${view.session.totalTokens}:${view.session.cost}:${view.session.unpricedTokens}`
         : ''
+      const accountMode = Boolean(view && view.provider === ACCOUNT_PROVIDER)
+      const quotaMode = Boolean(view && view.provider === QUOTA_PROVIDER)
 
       useEffect(() => {
         setOpen(false)
@@ -574,14 +792,23 @@ window.__ModuleLoader__.load({
       }, [sessionId])
 
       useEffect(() => {
-        if (hasTokens) balanceStore.requestRefresh(false)
-      }, [hasTokens, costSignature])
+        if (hasTokens && accountMode) balanceStore.requestRefresh(false)
+      }, [hasTokens, accountMode, costSignature])
+
+      useEffect(() => {
+        if (hasTokens && quotaMode) quotaStore.requestRefresh(false)
+      }, [hasTokens, quotaMode, costSignature])
 
       useEffect(() => {
         if (!hasTokens) return undefined
-        const onFocus = () => { balanceStore.requestRefresh(true) }
+        const onFocus = () => {
+          if (accountMode) balanceStore.requestRefresh(true)
+          if (quotaMode) quotaStore.requestRefresh(true)
+        }
         const onVisibility = () => {
-          if (document.visibilityState === 'visible') balanceStore.requestRefresh(true)
+          if (document.visibilityState !== 'visible') return
+          if (accountMode) balanceStore.requestRefresh(true)
+          if (quotaMode) quotaStore.requestRefresh(true)
         }
         window.addEventListener('focus', onFocus)
         document.addEventListener('visibilitychange', onVisibility)
@@ -589,7 +816,7 @@ window.__ModuleLoader__.load({
           window.removeEventListener('focus', onFocus)
           document.removeEventListener('visibilitychange', onVisibility)
         }
-      }, [hasTokens])
+      }, [hasTokens, accountMode, quotaMode])
 
       useEffect(() => {
         if (!hasTokens && open) setOpen(false)
@@ -636,7 +863,7 @@ window.__ModuleLoader__.load({
           document.removeEventListener('pointerdown', onPointerDown, true)
           document.removeEventListener('click', onClick, true)
         }
-      }, [open, view, balanceState])
+      }, [open, view, balanceState, quotaState])
 
       if (!view || !view.session || view.session.totalTokens === 0) return null
 
@@ -649,16 +876,25 @@ window.__ModuleLoader__.load({
       // swap it to the session total without changing the label: a new task
       // legitimately reads $0 until its first provider usage sample lands.
       const primaryText = taskText
-      const balanceText = balanceDisplay(balanceState)
-      const pillText = balanceText === null ? primaryText : `${primaryText} (${balanceText})`
-      const balanceAriaText = balanceState.status === 'loading'
-        ? t('balanceLoading')
-        : balanceState.status === 'unavailable'
-          ? t('balanceUnavailable')
-          : balanceText
-      const ariaLabel = balanceAriaText === null
-        ? t('aria', { task: taskText, session: sessionText })
-        : t('ariaBalance', { task: taskText, session: sessionText, balance: balanceAriaText })
+      const balanceText = accountMode ? balanceDisplay(balanceState) : null
+      const quotaText = quotaMode ? quotaDisplay(quotaState, t) : null
+      const pillText = balanceText !== null
+        ? `${primaryText} (${balanceText})`
+        : quotaText !== null
+          ? `${primaryText} (${quotaText})`
+          : primaryText
+      const balanceAriaText = !accountMode
+        ? null
+        : balanceState.status === 'loading'
+          ? t('balanceLoading')
+          : balanceState.status === 'unavailable'
+            ? t('balanceUnavailable')
+            : balanceText
+      const ariaLabel = quotaMode
+        ? t('ariaQuota', { task: taskText, session: sessionText, quota: quotaAria(quotaState, t) })
+        : balanceAriaText === null
+          ? t('aria', { task: taskText, session: sessionText })
+          : t('ariaBalance', { task: taskText, session: sessionText, balance: balanceAriaText })
 
       const panel = open && position
         ? h(Portal, {
@@ -681,15 +917,24 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dshtc-rule' }),
           h(CostSection, { title: t('task'), total: taskText, side: task, t }),
           h(CostSection, { title: t('session'), total: sessionText, side: session, t }),
-          h(BalanceSection, { state: balanceState, t }),
+          accountMode ? h(BalanceSection, { state: balanceState, t }) : null,
+          quotaMode ? h(QuotaSection, { state: quotaState, t }) : null,
           (task.unpricedTokens > 0 || session.unpricedTokens > 0)
             ? h('div', { className: 'dshtc-warning', role: 'status' }, t('unpriced'))
             : null,
           h('div', { className: 'dshtc-note' }, t('note')),
-          balanceState.status === 'unavailable'
-            ? h('div', { className: 'dshtc-note' }, t('balanceFailedNote'))
-            : balanceState.status !== 'idle'
-              ? h('div', { className: 'dshtc-note' }, t('balanceNote'))
+          accountMode
+            ? (balanceState.status === 'unavailable'
+              ? h('div', { className: 'dshtc-note' }, t('balanceFailedNote'))
+              : balanceState.status !== 'idle'
+                ? h('div', { className: 'dshtc-note' }, t('balanceNote'))
+                : null)
+            : quotaMode
+              ? (quotaState.status === 'unavailable'
+                ? h('div', { className: 'dshtc-note' }, quotaFailureText(quotaState.reason, t))
+                : quotaState.status !== 'idle'
+                  ? h('div', { className: 'dshtc-note' }, t('quotaNote'))
+                  : null)
               : null))
         : null
 
